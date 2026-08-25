@@ -36,7 +36,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         history = HistoryStore(cfg.history_db, cfg.history_raw_retention_days, cfg.history_aggregate_retention_days, cfg.history_enabled)
         await history.initialize()
         if cfg.history_enabled:
-            # Ensures retention/aggregates are consistent immediately after a reboot, not only after the next hourly cycle.
             await history.compact_and_retain()
         bus = EventBus(cfg.stream_queue_size)
         efa = EFAClient(cfg)
@@ -74,7 +73,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/", tags=["system"])
     def root() -> dict[str, object]:
-        return {"name": cfg.app_name, "version": __version__, "environment": cfg.environment, "docs": "/docs", "map": "/ui/map", "api": "/api/v2"}
+        return {"name": cfg.app_name, "version": __version__, "environment": cfg.environment, "docs": "/docs", "map": "/ui/map", "board_example": "/ui/board/de:08111:6115", "api": "/api/v2"}
 
     @app.get("/health", dependencies=[Depends(require_api_key)], tags=["system"])
     async def health(request: Request) -> dict[str, object]:
@@ -91,6 +90,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/ui/map", response_class=HTMLResponse, tags=["ui"])
     def map_ui() -> str:
         return (Path(__file__).parent / "static" / "map.html").read_text(encoding="utf-8")
+
+    @app.get("/ui/board/{stop_id}", response_class=HTMLResponse, tags=["ui"])
+    def board_ui(stop_id: str) -> str:
+        del stop_id
+        return (Path(__file__).parent / "static" / "board.html").read_text(encoding="utf-8")
 
     @app.get("/api/v2/stops/search", dependencies=[Depends(require_api_key)], tags=["stops"])
     async def stop_search(request: Request, q: str = Query(min_length=2), source: str = Query("both", pattern="^(static|efa|both)$"), limit: int = Query(20, ge=1, le=100)) -> dict[str, object]:
@@ -181,15 +185,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v2/stream/vehicles", dependencies=[Depends(require_api_key)], tags=["stream"])
     async def stream_vehicles(request: Request) -> StreamingResponse:
+        async def snapshot_event(event_name: str = "snapshot") -> str:
+            payload = {"type": "snapshot", "vehicles": request.app.state.service.live_vehicles(limit=10000), "feed": request.app.state.realtime.status.get("vehicles")}
+            return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
         async def generator():
             async with request.app.state.bus.subscribe() as queue:
-                initial = {"type": "snapshot", "vehicles": request.app.state.service.live_vehicles(limit=10000), "feed": request.app.state.realtime.status.get("vehicles")}
-                yield f"event: snapshot\ndata: {json.dumps(initial, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                yield await snapshot_event()
                 while True:
                     try:
                         event = await asyncio.wait_for(queue.get(), timeout=max(5, cfg.stream_heartbeat_seconds))
                         if event.get("type") == "vehicles":
                             yield f"event: vehicles\ndata: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                        elif event.get("type") == "resync":
+                            yield await snapshot_event("snapshot")
                     except TimeoutError:
                         yield f"event: heartbeat\ndata: {json.dumps({'ts': int(time.time())})}\n\n"
         return StreamingResponse(generator(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

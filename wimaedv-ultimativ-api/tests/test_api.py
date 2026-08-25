@@ -12,6 +12,7 @@ def test_api_key_board_ha_history_and_ui(gtfs_zip: Path, tmp_path: Path):
     with TestClient(app) as client:
         assert client.get("/ready").status_code == 200
         assert client.get("/ui/map").status_code == 200
+        assert client.get("/ui/board/de:test:1").status_code == 200
         assert client.get("/health").status_code == 401
         assert client.get("/api/v2/lines").status_code == 401
         headers = {"X-API-Key":"secret"}

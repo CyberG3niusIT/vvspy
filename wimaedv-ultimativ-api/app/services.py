@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import time
 from datetime import datetime, timedelta
 
 from .efa import EFAClient
@@ -18,7 +17,6 @@ class TransitService:
         if not stop:
             raise KeyError(stop_id)
         rows = self.static.scheduled_departures(stop_id, at, limit, horizon_minutes, True)
-        now = at
         for item in rows:
             update = self.realtime.trip_updates.get(str(item["trip_id"]))
             delay = None
@@ -40,19 +38,21 @@ class TransitService:
             if estimated is None and delay is not None:
                 estimated = (planned + timedelta(seconds=int(delay))).isoformat()
             effective = datetime.fromisoformat(str(estimated).replace("Z", "+00:00")) if estimated else planned
-            local_effective = effective.astimezone(now.tzinfo)
+            local_effective = effective.astimezone(at.tzinfo)
             item["estimated_departure"] = local_effective.isoformat() if estimated else None
             item["delay_seconds"] = int(delay) if delay is not None else None
             item["delay_minutes"] = round(int(delay) / 60, 1) if delay is not None else None
-            item["minutes_until"] = max(0, math.ceil((local_effective - now).total_seconds() / 60))
+            item["minutes_until"] = max(0, math.ceil((local_effective - at).total_seconds() / 60))
             item["realtime"] = bool(update)
             item["stop_schedule_relationship"] = relationship
             item["trip_schedule_relationship"] = trip_rel
-            item["canceled"] = trip_rel == "CANCELED"
+            item["canceled"] = trip_rel == "CANCELED" or relationship == "SKIPPED"
             if item["canceled"]:
                 item["status_text"] = "fällt aus"
             elif delay is None:
                 item["status_text"] = "keine Echtzeitdaten"
+            elif int(delay) < -30:
+                item["status_text"] = f"{round(int(delay) / 60)} min"
             elif int(delay) <= 30:
                 item["status_text"] = "pünktlich"
             else:
@@ -75,12 +75,12 @@ class TransitService:
 
     @staticmethod
     def _departure_speech(dep: dict[str, object]) -> str:
-        line = dep.get("route_short_name") or "Verbindung"
+        line = dep.get("route_short_name") or "unbekannte Linie"
         destination = dep.get("trip_headsign") or "unbekanntes Ziel"
         minutes = dep.get("minutes_until")
         platform = dep.get("platform_code")
         if dep.get("canceled"):
-            return f"Die {line} Richtung {destination} fällt aus."
+            return f"Die Fahrt der Linie {line} Richtung {destination} fällt aus."
         if minutes == 0:
             when = "jetzt"
         elif minutes == 1:
@@ -90,12 +90,14 @@ class TransitService:
         delay = dep.get("delay_seconds")
         if delay is None:
             punctuality = "Für diese Fahrt liegen keine Echtzeitdaten vor."
+        elif int(delay) < -30:
+            punctuality = f"Sie ist aktuell ungefähr {max(1, round(abs(int(delay)) / 60))} Minuten früher."
         elif int(delay) <= 30:
             punctuality = "Sie ist aktuell pünktlich."
         else:
             punctuality = f"Sie hat aktuell ungefähr {max(1, round(int(delay) / 60))} Minuten Verspätung."
         platform_text = f" Abfahrt von Gleis oder Steig {platform}." if platform else ""
-        return f"Die nächste {line} Richtung {destination} fährt {when}.{platform_text} {punctuality}"
+        return f"Die nächste Fahrt der Linie {line} Richtung {destination} fährt {when}.{platform_text} {punctuality}"
 
     def ha_next_departure(self, stop_id: str, at: datetime) -> dict[str, object]:
         board = self.board(stop_id, at, limit=8, horizon_minutes=180)
@@ -136,7 +138,7 @@ class TransitService:
                 tr = leg.get("transport") or {}
                 dest = tr.get("destination") or (leg.get("destination") or {}).get("name")
                 delay = (leg.get("origin") or {}).get("delay_seconds")
-                delay_text = "pünktlich" if delay is not None and int(delay) <= 30 else (f"etwa {max(1, round(int(delay) / 60))} Minuten verspätet" if delay is not None else "ohne Echtzeitstatus")
+                delay_text = "pünktlich" if delay is not None and -30 <= int(delay) <= 30 else (f"etwa {max(1, round(int(delay) / 60))} Minuten verspätet" if delay is not None and int(delay) > 30 else (f"etwa {max(1, round(abs(int(delay)) / 60))} Minuten früher" if delay is not None else "ohne Echtzeitstatus"))
                 parts.append(f"{tr.get('line')} Richtung {dest}, {delay_text}")
             speech = "Deine nächste Verbindung ist: " + "; danach ".join(parts) + "."
         return {"state": "ok", "available": True, "speech": speech, "journey": first, "origin": result.get("origin"), "destination": result.get("destination")}

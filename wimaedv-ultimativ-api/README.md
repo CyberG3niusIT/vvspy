@@ -1,6 +1,6 @@
 # WIMAEDV VVS ULTIMATIV API · 2.0.0
 
-Interne Transit-Datenplattform für den Raspberry Pi. Sie verbindet **GTFS Static**, **GTFS-Realtime VehiclePositions**, **TripUpdates**, **ServiceAlerts** und **EFA rapidJSON** und ergänzt sie um Historie, Live-Delta-Streaming, Bahntafel, Home-Assistant/Alexa-Verträge und eine Live-Karte.
+Interne Transit-Datenplattform für den Raspberry Pi. Sie verbindet **GTFS Static**, **GTFS-Realtime VehiclePositions**, **TripUpdates**, **ServiceAlerts** und **EFA rapidJSON** und ergänzt sie um Historie, Delta-Livestream, Live-Karte, echte Bahntafel, Delay-Analyse und Home-Assistant/Alexa-Verträge.
 
 ## Architektur
 
@@ -10,8 +10,8 @@ GTFS Static ───────────► vvs_static.sqlite3 ────
 VehiclePositions ─┐                              │
 TripUpdates ──────┼► Realtime Core / RAM ───────┼► FastAPI /api/v2
 ServiceAlerts ────┘          │                   │      │
-                             ├► SSE Delta Stream │      ├► Live Map
-                             └► Change-only ─────┘      ├► Bahntafel
+                             ├► SSE Delta Stream │      ├► Live Map + Track
+                             └► Change-only ─────┘      ├► Bahntafel UI
                                   History Writer        ├► HA/Alexa
                                         │               └► Analyse
                                         ▼
@@ -23,20 +23,19 @@ EFA StopFinder + Trip ───────────────────�
 
 ## Kernfunktionen
 
-- GTFS Static Import mit Parent-Stations, Platforms, Extended Route Types und GTFS-Zeiten >24:00
+- GTFS Static mit Parent-Stations, Platforms, Extended Route Types und Zeiten >24:00
 - GTFS-RT VehiclePositions / TripUpdates / ServiceAlerts
 - Trip → Route → Linie/Modus Mapping
-- persistente Vehicle- und Delay-Historie
-- **Change-only-Historisierung**: reine Feed-Timestamp-Wiederholungen werden nicht gespeichert
+- Change-only Vehicle- und Trip/Stop-Delay-Historie
 - 1-Minuten-Aggregation + Raw-/Aggregate-Retention
-- Live-Delta-SSE ohne Vollpolling
-- Live-Karte inkl. auswählbarem 24h-Fahrzeugtrack
-- normalisierte Bahntafel
+- SSE mit Backpressure-Resync statt still verlorener Deltas
+- `/ui/map`: Live-Karte + auswählbarer 24h-Fahrzeugtrack
+- `/ui/board/{stop_id}`: Vollbild-Abfahrtstafel
 - Journey Planner via EFA
-- Home-Assistant/Alexa-Endpunkte mit stabilen `state`/`speech`-Verträgen
-- historische Delay-Statistik und Trip-Summary
+- HA/Alexa-Endpunkte mit stabilen `state`/`speech`-Verträgen
+- historische Delay-Stats + Trip-Summary
 
-## Raspberry Pi Installation
+## Pi Installation / Upgrade
 
 ```bash
 cd wimaedv-ultimativ-api
@@ -44,13 +43,12 @@ sudo bash scripts/install-pi.sh
 sudo cp /PFAD/gtfs_realtime.zip /opt/wimaedv-vvs/data/gtfs.zip
 sudo chown wimaedv-vvs:wimaedv-vvs /opt/wimaedv-vvs/data/gtfs.zip
 sudo nano /etc/wimaedv-vvs.env
-sudo systemctl start wimaedv-vvs-api
-sudo systemctl status wimaedv-vvs-api
+sudo systemctl restart wimaedv-vvs-api
 ```
 
-### Home Assistant läuft auf einem anderen Host
+Das Installationsskript schützt `/opt/wimaedv-vvs/data/` vollständig vor `rsync --delete`. Upgrades ersetzen Code, aber weder Static-DB, History-DB noch GTFS-ZIP.
 
-Der sichere Default ist nur Loopback. Für dein HA auf einer anderen VM/Maschine im internen Netz:
+### Home Assistant auf anderem Host
 
 ```env
 BIND_HOST=0.0.0.0
@@ -58,22 +56,23 @@ PORT=8088
 API_KEY=HIER_EINEN_LANGEN_ZUFAELLIGEN_KEY_SETZEN
 ```
 
-`app.server` **verweigert den Start**, wenn auf eine Nicht-Loopback-Adresse gebunden werden soll und `API_KEY` leer ist. Firewall/Reverse-Proxy trotzdem auf dein internes Netz begrenzen.
+Nicht-Loopback ohne API-Key wird vom Python-Start **verweigert**. Firewall/Reverse-Proxy trotzdem auf das interne Netz begrenzen.
 
 Danach:
 
 ```text
 http://PI-IP:8088/docs
 http://PI-IP:8088/ui/map
-http://PI-IP:8088/health
+http://PI-IP:8088/ui/board/de:08111:6115
 ```
 
 ## API
 
 ```text
-GET /health
 GET /ready
+GET /health                              [Key wenn gesetzt]
 GET /ui/map
+GET /ui/board/{stop_id}
 
 GET /api/v2/stops/search
 GET /api/v2/stops/nearby
@@ -84,47 +83,24 @@ GET /api/v2/lines
 GET /api/v2/routes
 GET /api/v2/trips/{trip_id}
 GET /api/v2/trips/{trip_id}/shape
-
 GET /api/v2/live/vehicles
 GET /api/v2/live/vehicles/{vehicle_id}
 GET /api/v2/live/alerts
 GET /api/v2/stream/vehicles
-
 GET /api/v2/journeys
 GET /api/v2/history/vehicles/{vehicle_id}?resolution=auto|raw|1m
 GET /api/v2/history/trips/{trip_id}
 GET /api/v2/history/trips/{trip_id}/summary
 GET /api/v2/stats/delays
-
 GET /api/v2/ha/next-departure
 GET /api/v2/ha/board
 GET /api/v2/ha/line-status
 GET /api/v2/ha/commute
-
 GET  /internal/source-health
 POST /internal/history/compact
 ```
 
-## Live Map
-
-`/ui/map` lädt über den SSE-Endpunkt genau einen initialen Snapshot. Danach kommen nur Delta-Events mit `upserts` und `removed`. Ein Fahrzeug kann angeklickt und sein letzter 24h-Track aus der lokalen History-DB als Polyline eingeblendet werden.
-
-Der API-Key wird nur in `sessionStorage` gehalten und als `X-API-Key` gesendet; er landet nicht als Query-Parameter in Access-Logs.
-
-Leaflet/OSM werden vom Browser per CDN geladen. Das Backend ist davon unabhängig.
-
-## Bahntafel
-
-```bash
-curl -H 'X-API-Key: ...' \
-  'http://PI-IP:8088/api/v2/board/de:08111:6115?limit=20'
-```
-
-Enthalten: Sollzeit, Echtzeit, Delay, Ziel, Gleis/Steig, Countdown, Ausfall und Status.
-
-## Historie / Speicherstrategie
-
-Default:
+## Speicherstrategie
 
 ```text
 Vehicle Raw Change-Points        30 Tage
@@ -133,13 +109,13 @@ Trip/Stop Delay Change-Points   365 Tage
 Alerts                          First/Last Seen
 ```
 
-Wichtig: ein GTFS-RT `FULL_DATASET` wird **nicht** alle 15/20 Sekunden blind in SQLite gespiegelt. Vehicle- und Trip/Stop-Historie speichern semantische Zustandsänderungen. Das reduziert Schreiblast und SD-/SSD-Verschleiß erheblich.
+Ein GTFS-RT `FULL_DATASET` wird **nicht** alle 15/20 Sekunden blind persistiert. Vehicle- und Trip/Stop-Historie schreiben nur semantische Zustandsänderungen. So bleibt der Pi auch bei tausenden StopTimeUpdates schreib- und speicherseitig vernünftig.
 
-Der Aggregator verdichtet Vehicle-Rohdaten ab fünf Minuten Alter auf Minutenebene. Rohdaten werden erst nach der konfigurierten Raw-Retention gelöscht. Langzeit-Statistiken kombinieren automatisch Raw- und 1m-Daten ohne Doppelzählung.
+Vehicle-Raw wird ab fünf Minuten Alter minutenweise verdichtet; gelöscht wird Raw erst nach der konfigurierten Retention. Historienabfragen mit `resolution=auto` kombinieren automatisch ältere Minutenaggregate mit neuerem Raw. Der Retention-Lauf passiert beim Start und danach stündlich.
 
 ## Home Assistant → Alexa
 
-Beispiele unter `homeassistant/`.
+Konfigurationsbeispiele liegen unter `homeassistant/`:
 
 ```text
 /api/v2/ha/next-departure?stop=de:08116:3906
@@ -147,41 +123,36 @@ Beispiele unter `homeassistant/`.
 /api/v2/ha/commute?from=5003906&to=5006115
 ```
 
-Beispiel:
-
-```json
-{
-  "state": "7 min",
-  "speech": "Die nächste 168 Richtung Reichenbach fährt in 7 Minuten. Sie ist aktuell pünktlich.",
-  "line": "168",
-  "delay_seconds": 0
-}
-```
-
-Die Alexa-Beispiele verwenden `notify.alexa_media_*` der optionalen Alexa-Media-Player-Integration. Den Dienstnamen an deine HA-Installation anpassen.
+Die Antworten enthalten `state` plus einen deutschen `speech`-Text. Die Alexa-Beispiele verwenden beispielhaft die optionale Alexa-Media-Player-Integration; den `notify.*`-Dienst an deine HA-Installation anpassen.
 
 ## Sicherheit
 
-- Loopback als Default-Bind
-- Nicht-Loopback-Bind ohne API-Key wird beim systemd/Python-Start verweigert
-- API-Key als Header, nicht als URL-Token
-- genau ein Uvicorn Worker; Live-State liegt bewusst im Prozess
-- keine Stage-/Test-/Admin-Systeme als Runtime-Datenquelle
+- Loopback als Default
+- LAN-Bind ohne API-Key verweigert
+- API-Key via `X-API-Key`, nicht URL
+- `/ready` bleibt minimal/öffentlich; detailliertes `/health` ist bei gesetztem Key geschützt
+- genau ein Uvicorn Worker
+- keine Stage-/Test-/Admin-Systeme als Runtime-Quelle
 - keine Schreibzugriffe gegen VVS/EFA
-- mutierende interne Endpunkte ändern ausschließlich die lokale History-DB
+- mutierende interne Endpunkte ändern ausschließlich lokale History-Daten
+- SSE-Overflow erzeugt Resync statt inkonsistenten Client-State
 
 ## Shapes
 
-Der VVS-`shapes.txt`-Bestand ist groß. Deshalb `IMPORT_SHAPES=false` per Default. Für Liniengeometrie aktivieren und Static-DB neu importieren.
+`shapes.txt` ist sehr groß; `IMPORT_SHAPES=false` bleibt deshalb Default. Für Liniengeometrien aktivieren und Static-DB neu aufbauen.
 
 ## Validierung
 
+Offline-Code-Gate:
+
 ```bash
-python -m pip install -e '.[dev]'
-python -m compileall -q app tests
-ruff check .
-pytest -q
-python -m pip check
+bash scripts/validate-release.sh
 ```
 
-CI ist zusätzlich für Python 3.11/3.12 und Docker-Build definiert. Siehe `VALIDATION.md`.
+Live-Gate auf dem Pi:
+
+```bash
+python3 scripts/validate-pi-live.py --base http://127.0.0.1:8088 --key 'DEIN_KEY' --require-live
+```
+
+Details: `VALIDATION.md`.
