@@ -1,0 +1,14 @@
+services:
+  vvs-api:
+    build: .
+    container_name: wimaedv-vvs-ultimativ
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      GTFS_ZIP: /data/gtfs.zip
+      STATIC_DB: /data/vvs_static.sqlite3
+      HISTORY_DB: /data/vvs_history.sqlite3
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8088:8088"

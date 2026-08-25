@@ -1,0 +1,34 @@
+# In configuration.yaml einbinden oder passend in packages/ übernehmen.
+# secret: wimaedv_vvs_api_key: "..."
+rest:
+  - resource: "http://RASPBERRY-PI:8088/api/v2/ha/next-departure?stop=de:08116:3906"
+    scan_interval: 30
+    headers:
+      X-API-Key: !secret wimaedv_vvs_api_key
+    sensor:
+      - name: "VVS Ziegelhof nächste Abfahrt"
+        unique_id: vvs_ziegelhof_next_departure
+        value_template: "{{ value_json.state }}"
+        json_attributes:
+          - speech
+          - line
+          - destination
+          - platform
+          - planned
+          - estimated
+          - delay_seconds
+          - minutes_until
+
+  - resource: "http://RASPBERRY-PI:8088/api/v2/ha/line-status?line=S1"
+    scan_interval: 30
+    headers:
+      X-API-Key: !secret wimaedv_vvs_api_key
+    sensor:
+      - name: "VVS S1 Status"
+        unique_id: vvs_s1_status
+        value_template: "{{ value_json.state }}"
+        json_attributes:
+          - speech
+          - vehicle_count
+          - avg_delay_seconds
+          - max_delay_seconds
