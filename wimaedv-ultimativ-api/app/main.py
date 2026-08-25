@@ -35,6 +35,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await asyncio.to_thread(static.ensure_imported)
         history = HistoryStore(cfg.history_db, cfg.history_raw_retention_days, cfg.history_aggregate_retention_days, cfg.history_enabled)
         await history.initialize()
+        if cfg.history_enabled:
+            # Ensures retention/aggregates are consistent immediately after a reboot, not only after the next hourly cycle.
+            await history.compact_and_retain()
         bus = EventBus(cfg.stream_queue_size)
         efa = EFAClient(cfg)
         realtime = RealtimeManager(cfg, static, history, bus)
@@ -67,13 +70,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title=cfg.app_name, version=__version__, description="Interne WIMAEDV VVS Transit Data Platform", lifespan=lifespan)
     if cfg.cors_origin_list:
-        app.add_middleware(CORSMiddleware, allow_origins=cfg.cors_origin_list, allow_credentials=False, allow_methods=["GET"], allow_headers=["X-API-Key", "Content-Type"])
+        app.add_middleware(CORSMiddleware, allow_origins=cfg.cors_origin_list, allow_credentials=False, allow_methods=["GET", "POST"], allow_headers=["X-API-Key", "Content-Type"])
 
     @app.get("/", tags=["system"])
     def root() -> dict[str, object]:
         return {"name": cfg.app_name, "version": __version__, "environment": cfg.environment, "docs": "/docs", "map": "/ui/map", "api": "/api/v2"}
 
-    @app.get("/health", tags=["system"])
+    @app.get("/health", dependencies=[Depends(require_api_key)], tags=["system"])
     async def health(request: Request) -> dict[str, object]:
         return {"ok": True, "static": request.app.state.static.stats(), "realtime": request.app.state.realtime.status, "realtime_counts": request.app.state.realtime.snapshot_counts(), "history": await request.app.state.history.status(), "stream_subscribers": request.app.state.bus.subscriber_count}
 
@@ -179,9 +182,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v2/stream/vehicles", dependencies=[Depends(require_api_key)], tags=["stream"])
     async def stream_vehicles(request: Request) -> StreamingResponse:
         async def generator():
-            initial = {"type": "snapshot", "vehicles": request.app.state.service.live_vehicles(limit=10000), "feed": request.app.state.realtime.status.get("vehicles")}
-            yield f"event: snapshot\ndata: {json.dumps(initial, ensure_ascii=False, separators=(',', ':'))}\n\n"
             async with request.app.state.bus.subscribe() as queue:
+                initial = {"type": "snapshot", "vehicles": request.app.state.service.live_vehicles(limit=10000), "feed": request.app.state.realtime.status.get("vehicles")}
+                yield f"event: snapshot\ndata: {json.dumps(initial, ensure_ascii=False, separators=(',', ':'))}\n\n"
                 while True:
                     try:
                         event = await asyncio.wait_for(queue.get(), timeout=max(5, cfg.stream_heartbeat_seconds))
@@ -210,16 +213,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return start, end
 
     @app.get("/api/v2/history/vehicles/{vehicle_id}", dependencies=[Depends(require_api_key)], tags=["history"])
-    async def vehicle_history(request: Request, vehicle_id: str, from_ts: int | None = None, to_ts: int | None = None, limit: int = Query(5000, ge=1, le=50000)) -> dict[str, object]:
+    async def vehicle_history(request: Request, vehicle_id: str, from_ts: int | None = None, to_ts: int | None = None, limit: int = Query(5000, ge=1, le=50000), resolution: str = Query("auto", pattern="^(auto|raw|1m)$")) -> dict[str, object]:
         start, end = _range(from_ts, to_ts)
-        rows = await request.app.state.history.vehicle_history(vehicle_id, start, end, limit)
-        return {"vehicle_id": vehicle_id, "from_ts": start, "to_ts": end, "count": len(rows), "observations": rows}
+        rows = await request.app.state.history.vehicle_history(vehicle_id, start, end, limit, resolution)
+        return {"vehicle_id": vehicle_id, "from_ts": start, "to_ts": end, "resolution": resolution, "count": len(rows), "observations": rows}
 
     @app.get("/api/v2/history/trips/{trip_id}", dependencies=[Depends(require_api_key)], tags=["history"])
     async def trip_history(request: Request, trip_id: str, from_ts: int | None = None, to_ts: int | None = None, limit: int = Query(10000, ge=1, le=50000)) -> dict[str, object]:
         start, end = _range(from_ts, to_ts)
         rows = await request.app.state.history.trip_history(trip_id, start, end, limit)
         return {"trip_id": trip_id, "from_ts": start, "to_ts": end, "count": len(rows), "observations": rows}
+
+    @app.get("/api/v2/history/trips/{trip_id}/summary", dependencies=[Depends(require_api_key)], tags=["history"])
+    async def trip_summary(request: Request, trip_id: str, from_ts: int | None = None, to_ts: int | None = None) -> dict[str, object]:
+        start, end = _range(from_ts, to_ts)
+        return {"from_ts": start, "to_ts": end, **await request.app.state.history.trip_summary(trip_id, start, end)}
 
     @app.get("/api/v2/stats/delays", dependencies=[Depends(require_api_key)], tags=["history"])
     async def delay_stats(request: Request, from_ts: int | None = None, to_ts: int | None = None, line: str | None = None) -> dict[str, object]:

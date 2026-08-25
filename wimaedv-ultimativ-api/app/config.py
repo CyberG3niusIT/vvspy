@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     app_name: str = "WIMAEDV VVS ULTIMATIV API"
     environment: str = "internal"
     timezone: str = "Europe/Berlin"
+    bind_host: str = "127.0.0.1"
+    port: int = 8088
 
     gtfs_zip: Path = Path("/data/gtfs.zip")
     static_db: Path = Path("/data/vvs_static.sqlite3")

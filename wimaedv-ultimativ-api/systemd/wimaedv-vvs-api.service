@@ -10,7 +10,7 @@ Group=wimaedv-vvs
 WorkingDirectory=/opt/wimaedv-vvs
 EnvironmentFile=/etc/wimaedv-vvs.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/wimaedv-vvs/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8088 --workers 1
+ExecStart=/opt/wimaedv-vvs/.venv/bin/python -m app.server
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
