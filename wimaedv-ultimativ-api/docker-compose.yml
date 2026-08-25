@@ -1,0 +1,10 @@
+services:
+  vvs-api:
+    build: .
+    container_name: wimaedv-vvs-ultimativ
+    restart: unless-stopped
+    env_file: [.env]
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8088:8088"

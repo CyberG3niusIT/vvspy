@@ -1,0 +1,27 @@
+# Beispiel 1: morgens nur dann ansagen, wenn die S1 auffällig ist.
+# notify.alexa_media_wohnzimmer gehört zur optionalen Alexa-Media-Player-Integration;
+# den Service-Namen an deine Installation anpassen.
+- alias: "VVS S1 Verspätung morgens ansagen"
+  triggers:
+    - trigger: time
+      at: "06:45:00"
+  conditions:
+    - condition: template
+      value_template: "{{ states('sensor.vvs_s1_status') == 'delayed' }}"
+  actions:
+    - action: notify.alexa_media_wohnzimmer
+      data:
+        message: "{{ state_attr('sensor.vvs_s1_status', 'speech') }}"
+        data:
+          type: announce
+
+# Beispiel 2: nächste Ziegelhof-Abfahrt auf Sprachbefehl/Script vorlesen.
+script:
+  vvs_ziegelhof_ansage:
+    alias: "VVS Ziegelhof Ansage"
+    sequence:
+      - action: notify.alexa_media_wohnzimmer
+        data:
+          message: "{{ state_attr('sensor.vvs_ziegelhof_nachste_abfahrt', 'speech') }}"
+          data:
+            type: announce

@@ -1,0 +1,45 @@
+name: WIMAEDV ULTIMATIV API CI
+
+on:
+  push:
+    branches: [wimaedv-ultimativ-api-v2]
+    paths:
+      - 'wimaedv-ultimativ-api/**'
+      - '.github/workflows/wimaedv-ultimativ-api.yml'
+  pull_request:
+    paths:
+      - 'wimaedv-ultimativ-api/**'
+      - '.github/workflows/wimaedv-ultimativ-api.yml'
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12']
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: wimaedv-ultimativ-api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install -e '.[dev]'
+      - name: Compile
+        run: python -m compileall -q app tests
+      - name: Ruff critical
+        run: ruff check .
+      - name: Tests
+        run: pytest -q
+      - name: Dependency consistency
+        run: python -m pip check
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Docker build
+        run: docker build -t wimaedv-vvs-ultimativ:test wimaedv-ultimativ-api
