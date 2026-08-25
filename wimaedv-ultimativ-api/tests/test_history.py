@@ -30,12 +30,11 @@ async def test_trip_updates_are_change_only(tmp_path: Path):
     changed = {"t1":{"trip":{"trip_id":"t1","route_id":"r1","schedule_relationship":"SCHEDULED"},"stops":[{"stop_id":"s1","stop_sequence":1,"schedule_relationship":"SCHEDULED","departure":{"delay":120,"time":1060}}]}}
     assert await store.record_trip_updates(changed, 1060) == 1
     rows = await store.trip_history("t1", 0, int(time.time()) + 10)
-    assert len(rows) == 2
-    assert [row["delay_seconds"] for row in rows] == [60, 120]
+    assert len(rows) == 2 and [row["delay_seconds"] for row in rows] == [60, 120]
 
 
 @pytest.mark.asyncio
-async def test_history_compaction_and_auto_resolution(tmp_path: Path):
+async def test_history_compaction_is_incremental_and_auto_resolution_works(tmp_path: Path):
     store = HistoryStore(tmp_path / "history.sqlite3", raw_retention_days=0, aggregate_retention_days=365)
     await store.initialize()
     vehicle = {"entity_id":"e1","vehicle_id":"v1","trip":{"trip_id":"t1","route_id":"r1"},"position":{"lat":48.78,"lon":9.18,"bearing":0.0,"speed_mps":2.0},"current_stop_sequence":1,"stop_id":"de:test:1:1","timestamp":100,"current_status":"IN_TRANSIT_TO","stale":False}
@@ -45,8 +44,10 @@ async def test_history_compaction_and_auto_resolution(tmp_path: Path):
     old = int(time.time()) - 3600
     with store._connect() as con:
         con.execute("UPDATE vehicle_observations SET observed_at=?", (old,)); con.commit()
-    result = await store.compact_and_retain()
-    assert result["aggregated"] >= 1
+    first = await store.compact_and_retain()
+    second = await store.compact_and_retain()
+    assert first["aggregated"] >= 1
+    assert second["aggregated"] == 0
     rows = await store.vehicle_history("v1", old - 60, int(time.time()), resolution="auto")
     assert rows and rows[0]["resolution"] == "1m"
     stats = await store.delay_stats(old - 60, int(time.time()), "S1")

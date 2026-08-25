@@ -125,12 +125,7 @@ CREATE TABLE IF NOT EXISTS alerts_history(
             con.commit()
 
     async def record_trip_updates(self, trip_updates: dict[str, dict[str, object]], feed_timestamp: int | None) -> int:
-        """Persist only semantically changed stop-delay states.
-
-        A FULL_DATASET feed can contain thousands of trip/stop states every poll. Writing all of them
-        every 20 seconds would be pointless on a Pi. The in-memory cache still holds the full latest
-        feed; history only receives transitions in delay/relationship/time state.
-        """
+        """Persist semantic trip/stop changes, never every row of every FULL_DATASET poll."""
         if not self.enabled:
             return 0
         observed_at = int(time.time())
@@ -147,17 +142,11 @@ CREATE TABLE IF NOT EXISTS alerts_history(
                 departure = stop.get("departure") or {}
                 arrival = stop.get("arrival") or {}
                 event = departure or arrival
-                fingerprint = (
-                    event.get("delay"),
-                    event.get("time"),
-                    stop.get("schedule_relationship"),
-                    (trip.get("schedule_relationship") if isinstance(trip, dict) else None),
-                )
+                fingerprint = (event.get("delay"), event.get("time"), stop.get("schedule_relationship"), trip.get("schedule_relationship"))
                 if self._last_trip_stop_fingerprint.get(key) == fingerprint:
                     continue
                 self._last_trip_stop_fingerprint[key] = fingerprint
                 rows.append((observed_at, feed_timestamp, trip_id, route_id, stop_id, stop_sequence, event.get("delay"), stop.get("schedule_relationship")))
-        # Bound memory to keys present in the latest FULL_DATASET snapshot.
         if len(self._last_trip_stop_fingerprint) > max(10_000, len(live_keys) * 2):
             self._last_trip_stop_fingerprint = {k: v for k, v in self._last_trip_stop_fingerprint.items() if k in live_keys}
         if not rows:
@@ -193,16 +182,24 @@ CREATE TABLE IF NOT EXISTS alerts_history(
 
     def _compact_sync(self) -> dict[str, int]:
         now = int(time.time())
-        aggregate_input_cutoff = now - 300
-        raw_cutoff = now - self.raw_retention_days * 86400
-        aggregate_cutoff = now - self.aggregate_retention_days * 86400
+        # Only completed minutes older than five minutes become immutable aggregates.
+        compact_before = ((now - 300) // 60) * 60
+        raw_retention_cutoff = now - self.raw_retention_days * 86400
+        aggregate_retention_cutoff = now - self.aggregate_retention_days * 86400
         with self._connect() as con:
-            before = con.total_changes
-            con.execute("""INSERT OR REPLACE INTO vehicle_observations_1m(bucket_ts,vehicle_id,trip_id,route_id,line,mode,lat,lon,avg_speed_mps,avg_delay_seconds,max_delay_seconds,over_5min_samples,over_10min_samples,samples) SELECT (observed_at/60)*60,vehicle_id,MAX(trip_id),MAX(route_id),MAX(line),MAX(mode),AVG(lat),AVG(lon),AVG(speed_mps),AVG(delay_seconds),MAX(delay_seconds),SUM(CASE WHEN delay_seconds>=300 THEN 1 ELSE 0 END),SUM(CASE WHEN delay_seconds>=600 THEN 1 ELSE 0 END),COUNT(*) FROM vehicle_observations WHERE observed_at<? GROUP BY (observed_at/60)*60,vehicle_id""", (aggregate_input_cutoff,))
-            aggregated = con.total_changes - before
-            deleted_raw = con.execute("DELETE FROM vehicle_observations WHERE observed_at<?", (raw_cutoff,)).rowcount
-            deleted_aggregate = con.execute("DELETE FROM vehicle_observations_1m WHERE bucket_ts<?", (aggregate_cutoff,)).rowcount
-            con.execute("DELETE FROM trip_delay_observations WHERE observed_at<?", (aggregate_cutoff,))
+            row = con.execute("SELECT value FROM meta WHERE key='vehicle_1m_compacted_before'").fetchone()
+            compact_from = int(row[0]) if row else 0
+            aggregated = 0
+            if compact_before > compact_from:
+                before = con.total_changes
+                con.execute("""INSERT OR REPLACE INTO vehicle_observations_1m(bucket_ts,vehicle_id,trip_id,route_id,line,mode,lat,lon,avg_speed_mps,avg_delay_seconds,max_delay_seconds,over_5min_samples,over_10min_samples,samples) SELECT (observed_at/60)*60,vehicle_id,MAX(trip_id),MAX(route_id),MAX(line),MAX(mode),AVG(lat),AVG(lon),AVG(speed_mps),AVG(delay_seconds),MAX(delay_seconds),SUM(CASE WHEN delay_seconds>=300 THEN 1 ELSE 0 END),SUM(CASE WHEN delay_seconds>=600 THEN 1 ELSE 0 END),COUNT(*) FROM vehicle_observations WHERE observed_at>=? AND observed_at<? GROUP BY (observed_at/60)*60,vehicle_id""", (compact_from, compact_before))
+                aggregated = con.total_changes - before
+                con.execute("INSERT INTO meta(key,value) VALUES('vehicle_1m_compacted_before',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(compact_before),))
+            # Never delete a raw row that was not eligible for aggregation yet.
+            safe_raw_delete_cutoff = min(raw_retention_cutoff, compact_before)
+            deleted_raw = con.execute("DELETE FROM vehicle_observations WHERE observed_at<?", (safe_raw_delete_cutoff,)).rowcount
+            deleted_aggregate = con.execute("DELETE FROM vehicle_observations_1m WHERE bucket_ts<?", (aggregate_retention_cutoff,)).rowcount
+            con.execute("DELETE FROM trip_delay_observations WHERE observed_at<?", (aggregate_retention_cutoff,))
             con.commit()
         return {"aggregated": aggregated, "deleted_raw": deleted_raw, "deleted_aggregate": deleted_aggregate}
 
@@ -290,5 +287,6 @@ CREATE TABLE IF NOT EXISTS alerts_history(
             with self._connect() as con:
                 tables = {table: con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in ("vehicle_observations", "vehicle_observations_1m", "trip_delay_observations", "alerts_history")}
                 version = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            return {"enabled": True, "db": str(self.path), "schema_version": version[0] if version else None, "counts": tables, "size_bytes": self.path.stat().st_size if self.path.exists() else 0, "checked_at": utc_now().isoformat()}
+                watermark = con.execute("SELECT value FROM meta WHERE key='vehicle_1m_compacted_before'").fetchone()
+            return {"enabled": True, "db": str(self.path), "schema_version": version[0] if version else None, "vehicle_1m_compacted_before": int(watermark[0]) if watermark else None, "counts": tables, "size_bytes": self.path.stat().st_size if self.path.exists() else 0, "checked_at": utc_now().isoformat()}
         return await asyncio.to_thread(read)
